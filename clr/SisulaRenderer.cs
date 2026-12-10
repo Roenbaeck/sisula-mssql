@@ -11,13 +11,17 @@ using Microsoft.SqlServer.Server;
 // defines SISULA_TEST. A normal build is a single file and behaves exactly as before.
 public static partial class SisulaRenderer
 {
-    // Precompiled directive regexes (caching for performance)
+    // Precompiled directive regexes (caching for performance). This file tracks sisula's core/sisula.js: the same patterns,
+    // and the same structure of rendering (RenderScript, RenderContent, DirectiveView), so that both give the same output.
     private static readonly Regex ReForeach = new Regex("^\\s*\\$/\\s*foreach\\s+(\\w+)\\s+in\\s+(.+?)\\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex ReForeachInline = new Regex("^\\s*\\$/\\s*foreach\\s+(\\w+)\\s+in\\s+(.+?)\\s+(.*?)\\$/\\s*endfor\\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex ReForeachInlineEmbedded = new Regex("\\$/\\s*foreach\\s+(\\w+)\\s+in\\s+(.+?)\\s+(.*?)\\$/\\s*endfor", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private const string InlineForeachHead = "\\$/\\s*foreach\\s+(\\w+)\\s+in\\s+(.+?)\\s+";
+    private const string InlineForeachBody = "(.*?)\\$/\\s*endfor";
+    // A line that is an inline foreach: 1 = the indentation and head (2 = variable, 3 = path and clauses), 4 = the body.
+    private static readonly Regex ReForeachInline = new Regex("^(\\s*" + InlineForeachHead + ")" + InlineForeachBody + "\\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    // An inline foreach (groups as above) or an inline if (5 = its head, 6 = its condition and branches) within a line.
+    private static readonly Regex ReInlineDirective = new Regex("(" + InlineForeachHead + ")" + InlineForeachBody +
+        "|(\\$/\\s*if\\s+)(.*?)\\$/\\s*endif\\s*", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex ReEndFor = new Regex("^\\s*\\$/\\s*endfor\\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex ReIfInline = new Regex("^\\s*\\$/\\s*if\\s+(.*?)\\s*\\$/\\s*endif\\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.Singleline);
-    private static readonly Regex ReIfInlineEmbedded = new Regex("\\$/\\s*if\\s+(.*?)\\$/\\s*endif\\s*", RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.Singleline);
     private static readonly Regex ReIf = new Regex("^\\s*\\$/\\s*if\\s+(.+?)\\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex ReEndIf = new Regex("^\\s*\\$/\\s*endif\\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex ReElse = new Regex("^\\s*\\$/\\s*else\\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -25,6 +29,12 @@ public static partial class SisulaRenderer
     // A line guard, "<content> $/ when <condition>": the content (without the spaces before the guard) and the condition.
     private static readonly Regex ReWhen = new Regex("^(.*?)[ \\t]*\\$/[ \\t]*when\\b(.*)$", RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.Singleline);
     private static readonly Regex ReHasWhen = new Regex("\\$/\\s*when\\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    // Fragments: "$/ define <name>" ... "$/ enddefine", and "$/ use <name>" where the lines are wanted.
+    private static readonly Regex ReDefineAny = new Regex("^\\s*\\$/\\s*define\\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex ReDefine = new Regex("^\\s*\\$/\\s*define\\s+(\\w+)\\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex ReEndDefine = new Regex("^\\s*\\$/\\s*enddefine\\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex ReUseAny = new Regex("^\\s*\\$/\\s*use\\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex ReUse = new Regex("^\\s*\\$/\\s*use\\s+(\\w+)\\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex ReCommentLine = new Regex("^\\s*\\$-.*$", RegexOptions.Compiled);
     private static readonly Regex ReInlineComment = new Regex("\\$-.*?-\\$", RegexOptions.Compiled);
     // Negation of one term: "not x" or "!x". Binds tighter than and/or; "!=" is a comparison, not a negation.
@@ -34,14 +44,119 @@ public static partial class SisulaRenderer
     private static readonly Regex ReAnyEndFor = new Regex("\\$/\\s*endfor", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     // An empty array as JSON_QUERY returns it: the original text, so the brackets may hold whitespace.
     private static readonly Regex ReEmptyArray = new Regex("^\\[\\s*\\]$", RegexOptions.Compiled);
-    // The three token forms in one pattern, so that a single pass renders them:
-    //   $'path'$           a quoted SQL string literal
-    //   $|path|$           text that is safe on one SQL comment line
-    //   $path$ or ${path}$ the value as it is
-    private const string TokenPath = "[\\p{L}\\p{Nd}_]+(?:\\[\\d+\\])?(?:\\.[\\p{L}\\p{Nd}_]+(?:\\[\\d+\\])?)*(?:\\(\\))?";
+    // The letters and decimal digits of a path, as core/sisula.js has them: a class of the characters of the Basic
+    // Multilingual Plane and the surrogate pairs of the others, so that both renderers take the same names.
+    // <path-characters> Unicode 17.0, copied from sisula's core/sisula.js by scripts/update-path-characters.ps1
+    private const string PathCharacters =
+        "[0-9A-Z_a-z\u00aa\u00b5\u00ba\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u02c1\u02c6" +
+        "-\u02d1\u02e0-\u02e4\u02ec\u02ee\u0370-\u0374\u0376\u0377\u037a-\u037d\u037f\u0386\u0388-\u038a\u038c\u038e-\u03a1" +
+        "\u03a3-\u03f5\u03f7-\u0481\u048a-\u052f\u0531-\u0556\u0559\u0560-\u0588\u05d0-\u05ea\u05ef-\u05f2\u0620-" +
+        "\u064a\u0660-\u0669\u066e\u066f\u0671-\u06d3\u06d5\u06e5\u06e6\u06ee-\u06fc\u06ff\u0710\u0712-\u072f\u074d-\u07a5\u07b1" +
+        "\u07c0-\u07ea\u07f4\u07f5\u07fa\u0800-\u0815\u081a\u0824\u0828\u0840-\u0858\u0860-\u086a\u0870-\u0887\u0889-\u088f" +
+        "\u08a0-\u08c9\u0904-\u0939\u093d\u0950\u0958-\u0961\u0966-\u096f\u0971-\u0980\u0985-\u098c\u098f\u0990\u0993-" +
+        "\u09a8\u09aa-\u09b0\u09b2\u09b6-\u09b9\u09bd\u09ce\u09dc\u09dd\u09df-\u09e1\u09e6-\u09f1\u09fc\u0a05-\u0a0a\u0a0f\u0a10" +
+        "\u0a13-\u0a28\u0a2a-\u0a30\u0a32\u0a33\u0a35\u0a36\u0a38\u0a39\u0a59-\u0a5c\u0a5e\u0a66-\u0a6f\u0a72-\u0a74\u0a85-" +
+        "\u0a8d\u0a8f-\u0a91\u0a93-\u0aa8\u0aaa-\u0ab0\u0ab2\u0ab3\u0ab5-\u0ab9\u0abd\u0ad0\u0ae0\u0ae1\u0ae6-\u0aef\u0af9\u0b05" +
+        "-\u0b0c\u0b0f\u0b10\u0b13-\u0b28\u0b2a-\u0b30\u0b32\u0b33\u0b35-\u0b39\u0b3d\u0b5c\u0b5d\u0b5f-\u0b61\u0b66-\u0b6f" +
+        "\u0b71\u0b83\u0b85-\u0b8a\u0b8e-\u0b90\u0b92-\u0b95\u0b99\u0b9a\u0b9c\u0b9e\u0b9f\u0ba3\u0ba4\u0ba8-\u0baa\u0bae-\u0bb9" +
+        "\u0bd0\u0be6-\u0bef\u0c05-\u0c0c\u0c0e-\u0c10\u0c12-\u0c28\u0c2a-\u0c39\u0c3d\u0c58-\u0c5a\u0c5c\u0c5d\u0c60\u0c61" +
+        "\u0c66-\u0c6f\u0c80\u0c85-\u0c8c\u0c8e-\u0c90\u0c92-\u0ca8\u0caa-\u0cb3\u0cb5-\u0cb9\u0cbd\u0cdc-\u0cde\u0ce0" +
+        "\u0ce1\u0ce6-\u0cef\u0cf1\u0cf2\u0d04-\u0d0c\u0d0e-\u0d10\u0d12-\u0d3a\u0d3d\u0d4e\u0d54-\u0d56\u0d5f-\u0d61\u0d66" +
+        "-\u0d6f\u0d7a-\u0d7f\u0d85-\u0d96\u0d9a-\u0db1\u0db3-\u0dbb\u0dbd\u0dc0-\u0dc6\u0de6-\u0def\u0e01-\u0e30" +
+        "\u0e32\u0e33\u0e40-\u0e46\u0e50-\u0e59\u0e81\u0e82\u0e84\u0e86-\u0e8a\u0e8c-\u0ea3\u0ea5\u0ea7-\u0eb0\u0eb2\u0eb3\u0ebd" +
+        "\u0ec0-\u0ec4\u0ec6\u0ed0-\u0ed9\u0edc-\u0edf\u0f00\u0f20-\u0f29\u0f40-\u0f47\u0f49-\u0f6c\u0f88-\u0f8c\u1000" +
+        "-\u102a\u103f-\u1049\u1050-\u1055\u105a-\u105d\u1061\u1065\u1066\u106e-\u1070\u1075-\u1081\u108e\u1090-\u1099" +
+        "\u10a0-\u10c5\u10c7\u10cd\u10d0-\u10fa\u10fc-\u1248\u124a-\u124d\u1250-\u1256\u1258\u125a-\u125d\u1260-\u1288" +
+        "\u128a-\u128d\u1290-\u12b0\u12b2-\u12b5\u12b8-\u12be\u12c0\u12c2-\u12c5\u12c8-\u12d6\u12d8-\u1310\u1312-" +
+        "\u1315\u1318-\u135a\u1380-\u138f\u13a0-\u13f5\u13f8-\u13fd\u1401-\u166c\u166f-\u167f\u1681-\u169a\u16a0-" +
+        "\u16ea\u16f1-\u16f8\u1700-\u1711\u171f-\u1731\u1740-\u1751\u1760-\u176c\u176e-\u1770\u1780-\u17b3\u17d7\u17dc" +
+        "\u17e0-\u17e9\u1810-\u1819\u1820-\u1878\u1880-\u1884\u1887-\u18a8\u18aa\u18b0-\u18f5\u1900-\u191e\u1946-" +
+        "\u196d\u1970-\u1974\u1980-\u19ab\u19b0-\u19c9\u19d0-\u19d9\u1a00-\u1a16\u1a20-\u1a54\u1a80-\u1a89\u1a90-" +
+        "\u1a99\u1aa7\u1b05-\u1b33\u1b45-\u1b4c\u1b50-\u1b59\u1b83-\u1ba0\u1bae-\u1be5\u1c00-\u1c23\u1c40-\u1c49\u1c4d" +
+        "-\u1c7d\u1c80-\u1c8a\u1c90-\u1cba\u1cbd-\u1cbf\u1ce9-\u1cec\u1cee-\u1cf3\u1cf5\u1cf6\u1cfa\u1d00-\u1dbf\u1e00" +
+        "-\u1f15\u1f18-\u1f1d\u1f20-\u1f45\u1f48-\u1f4d\u1f50-\u1f57\u1f59\u1f5b\u1f5d\u1f5f-\u1f7d\u1f80-\u1fb4\u1fb6" +
+        "-\u1fbc\u1fbe\u1fc2-\u1fc4\u1fc6-\u1fcc\u1fd0-\u1fd3\u1fd6-\u1fdb\u1fe0-\u1fec\u1ff2-\u1ff4\u1ff6-\u1ffc" +
+        "\u2071\u207f\u2090-\u209c\u2102\u2107\u210a-\u2113\u2115\u2119-\u211d\u2124\u2126\u2128\u212a-\u212d\u212f-\u2139\u213c" +
+        "-\u213f\u2145-\u2149\u214e\u2183\u2184\u2c00-\u2ce4\u2ceb-\u2cee\u2cf2\u2cf3\u2d00-\u2d25\u2d27\u2d2d\u2d30-\u2d67" +
+        "\u2d6f\u2d80-\u2d96\u2da0-\u2da6\u2da8-\u2dae\u2db0-\u2db6\u2db8-\u2dbe\u2dc0-\u2dc6\u2dc8-\u2dce\u2dd0-" +
+        "\u2dd6\u2dd8-\u2dde\u2e2f\u3005\u3006\u3031-\u3035\u303b\u303c\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff" +
+        "\u3105-\u312f\u3131-\u318e\u31a0-\u31bf\u31f0-\u31ff\u3400-\u4dbf\u4e00-\ua48c\ua4d0-\ua4fd\ua500-\ua60c" +
+        "\ua610-\ua62b\ua640-\ua66e\ua67f-\ua69d\ua6a0-\ua6e5\ua717-\ua71f\ua722-\ua788\ua78b-\ua7dc\ua7f1-\ua801" +
+        "\ua803-\ua805\ua807-\ua80a\ua80c-\ua822\ua840-\ua873\ua882-\ua8b3\ua8d0-\ua8d9\ua8f2-\ua8f7\ua8fb\ua8fd\ua8fe" +
+        "\ua900-\ua925\ua930-\ua946\ua960-\ua97c\ua984-\ua9b2\ua9cf-\ua9d9\ua9e0-\ua9e4\ua9e6-\ua9fe\uaa00-\uaa28" +
+        "\uaa40-\uaa42\uaa44-\uaa4b\uaa50-\uaa59\uaa60-\uaa76\uaa7a\uaa7e-\uaaaf\uaab1\uaab5\uaab6\uaab9-\uaabd\uaac0\uaac2" +
+        "\uaadb-\uaadd\uaae0-\uaaea\uaaf2-\uaaf4\uab01-\uab06\uab09-\uab0e\uab11-\uab16\uab20-\uab26\uab28-\uab2e" +
+        "\uab30-\uab5a\uab5c-\uab69\uab70-\uabe2\uabf0-\uabf9\uac00-\ud7a3\ud7b0-\ud7c6\ud7cb-\ud7fb\uf900-\ufa6d" +
+        "\ufa70-\ufad9\ufb00-\ufb06\ufb13-\ufb17\ufb1d\ufb1f-\ufb28\ufb2a-\ufb36\ufb38-\ufb3c\ufb3e\ufb40\ufb41\ufb43\ufb44" +
+        "\ufb46-\ufbb1\ufbd3-\ufd3d\ufd50-\ufd8f\ufd92-\ufdc7\ufdf0-\ufdfb\ufe70-\ufe74\ufe76-\ufefc\uff10-\uff19" +
+        "\uff21-\uff3a\uff41-\uff5a\uff66-\uffbe\uffc2-\uffc7\uffca-\uffcf\uffd2-\uffd7\uffda-\uffdc]|[" +
+        "\ud800][\udc00-\udc0b\udc0d-\udc26\udc28-\udc3a\udc3c\udc3d\udc3f-\udc4d\udc50-\udc5d\udc80-\udcfa\ude80" +
+        "-\ude9c\udea0-\uded0\udf00-\udf1f\udf2d-\udf40\udf42-\udf49\udf50-\udf75\udf80-\udf9d\udfa0-\udfc3\udfc8" +
+        "-\udfcf]|[\ud801][\udc00-\udc9d\udca0-\udca9\udcb0-\udcd3\udcd8-\udcfb\udd00-\udd27\udd30" +
+        "-\udd63\udd70-\udd7a\udd7c-\udd8a\udd8c-\udd92\udd94\udd95\udd97-\udda1\udda3-\uddb1\uddb3-\uddb9\uddbb\uddbc" +
+        "\uddc0-\uddf3\ude00-\udf36\udf40-\udf55\udf60-\udf67\udf80-\udf85\udf87-\udfb0\udfb2-\udfba]|[" +
+        "\ud802][\udc00-\udc05\udc08\udc0a-\udc35\udc37\udc38\udc3c\udc3f-\udc55\udc60-\udc76\udc80-\udc9e\udce0-" +
+        "\udcf2\udcf4\udcf5\udd00-\udd15\udd20-\udd39\udd40-\udd59\udd80-\uddb7\uddbe\uddbf\ude00\ude10-\ude13\ude15-\ude17" +
+        "\ude19-\ude35\ude60-\ude7c\ude80-\ude9c\udec0-\udec7\udec9-\udee4\udf00-\udf35\udf40-\udf55\udf60-\udf72" +
+        "\udf80-\udf91]|[\ud803][\udc00-\udc48\udc80-\udcb2\udcc0-\udcf2\udd00-\udd23\udd30-\udd39" +
+        "\udd40-\udd65\udd6f-\udd85\ude80-\udea9\udeb0\udeb1\udec2-\udec7\udf00-\udf1c\udf27\udf30-\udf45\udf70-\udf81" +
+        "\udfb0-\udfc4\udfe0-\udff6]|[\ud804][\udc03-\udc37\udc66-\udc6f\udc71\udc72\udc75\udc83-\udcaf" +
+        "\udcd0-\udce8\udcf0-\udcf9\udd03-\udd26\udd36-\udd3f\udd44\udd47\udd50-\udd72\udd76\udd83-\uddb2\uddc1-\uddc4" +
+        "\uddd0-\uddda\udddc\ude00-\ude11\ude13-\ude2b\ude3f\ude40\ude80-\ude86\ude88\ude8a-\ude8d\ude8f-\ude9d\ude9f-" +
+        "\udea8\udeb0-\udede\udef0-\udef9\udf05-\udf0c\udf0f\udf10\udf13-\udf28\udf2a-\udf30\udf32\udf33\udf35-\udf39\udf3d" +
+        "\udf50\udf5d-\udf61\udf80-\udf89\udf8b\udf8e\udf90-\udfb5\udfb7\udfd1\udfd3]|[\ud805][\udc00-\udc34" +
+        "\udc47-\udc4a\udc50-\udc59\udc5f-\udc61\udc80-\udcaf\udcc4\udcc5\udcc7\udcd0-\udcd9\udd80-\uddae\uddd8-\udddb" +
+        "\ude00-\ude2f\ude44\ude50-\ude59\ude80-\udeaa\udeb8\udec0-\udec9\uded0-\udee3\udf00-\udf1a\udf30-\udf39\udf40" +
+        "-\udf46]|[\ud806][\udc00-\udc2b\udca0-\udce9\udcff-\udd06\udd09\udd0c-\udd13\udd15\udd16\udd18" +
+        "-\udd2f\udd3f\udd41\udd50-\udd59\udda0-\udda7\uddaa-\uddd0\udde1\udde3\ude00\ude0b-\ude32\ude3a\ude50\ude5c-\ude89" +
+        "\ude9d\udeb0-\udef8\udfc0-\udfe0\udff0-\udff9]|[\ud807][\udc00-\udc08\udc0a-\udc2e\udc40\udc50" +
+        "-\udc59\udc72-\udc8f\udd00-\udd06\udd08\udd09\udd0b-\udd30\udd46\udd50-\udd59\udd60-\udd65\udd67\udd68\udd6a-" +
+        "\udd89\udd98\udda0-\udda9\uddb0-\udddb\udde0-\udde9\udee0-\udef2\udf02\udf04-\udf10\udf12-\udf33\udf50-\udf59" +
+        "\udfb0]|[\ud808][\udc00-\udf99]|[\ud809][\udc80-\udd43]|[\ud80b]" +
+        "[\udf90-\udff0]|[\ud80c\ud80e\ud80f\ud81c-\ud822\ud840-\ud868\ud86a-\ud86d\ud86f-\ud872\ud874-" +
+        "\ud879\ud880-\ud883\ud885-\ud88c][\udc00-\udfff]|[\ud80d][\udc00-\udc2f\udc41-\udc46" +
+        "\udc60-\udfff]|[\ud810][\udc00-\udffa]|[\ud811][\udc00-\ude46]|[" +
+        "\ud818][\udd00-\udd1d\udd30-\udd39]|[\ud81a][\udc00-\ude38\ude40-\ude5e\ude60-\ude69" +
+        "\ude70-\udebe\udec0-\udec9\uded0-\udeed\udf00-\udf2f\udf40-\udf43\udf50-\udf59\udf63-\udf77\udf7d-\udf8f" +
+        "]|[\ud81b][\udd40-\udd6c\udd70-\udd79\ude40-\ude7f\udea0-\udeb8\udebb-\uded3\udf00-\udf4a" +
+        "\udf50\udf93-\udf9f\udfe0\udfe1\udfe3\udff2\udff3]|[\ud823][\udc00-\udcd5\udcff-\udd1e\udd80-\uddf2" +
+        "]|[\ud82b][\udff0-\udff3\udff5-\udffb\udffd\udffe]|[\ud82c][\udc00-\udd22\udd32" +
+        "\udd50-\udd52\udd55\udd64-\udd67\udd70-\udefb]|[\ud82f][\udc00-\udc6a\udc70-\udc7c\udc80-" +
+        "\udc88\udc90-\udc99]|[\ud833][\udcf0-\udcf9]|[\ud835][\udc00-\udc54\udc56-" +
+        "\udc9c\udc9e\udc9f\udca2\udca5\udca6\udca9-\udcac\udcae-\udcb9\udcbb\udcbd-\udcc3\udcc5-\udd05\udd07-\udd0a\udd0d-" +
+        "\udd14\udd16-\udd1c\udd1e-\udd39\udd3b-\udd3e\udd40-\udd44\udd46\udd4a-\udd50\udd52-\udea5\udea8-\udec0\udec2" +
+        "-\udeda\udedc-\udefa\udefc-\udf14\udf16-\udf34\udf36-\udf4e\udf50-\udf6e\udf70-\udf88\udf8a-\udfa8\udfaa" +
+        "-\udfc2\udfc4-\udfcb\udfce-\udfff]|[\ud837][\udf00-\udf1e\udf25-\udf2a]|[\ud838" +
+        "][\udc30-\udc6d\udd00-\udd2c\udd37-\udd3d\udd40-\udd49\udd4e\ude90-\udead\udec0-\udeeb\udef0-\udef9" +
+        "]|[\ud839][\udcd0-\udceb\udcf0-\udcf9\uddd0-\udded\uddf0-\uddfa\udec0-\udede\udee0-\udee2" +
+        "\udee4\udee5\udee7-\udeed\udef0-\udef4\udefe\udeff\udfe0-\udfe6\udfe8-\udfeb\udfed\udfee\udff0-\udffe]|[" +
+        "\ud83a][\udc00-\udcc4\udd00-\udd43\udd4b\udd50-\udd59]|[\ud83b][\ude00-\ude03\ude05-" +
+        "\ude1f\ude21\ude22\ude24\ude27\ude29-\ude32\ude34-\ude37\ude39\ude3b\ude42\ude47\ude49\ude4b\ude4d-\ude4f\ude51\ude52\ude54\ude57" +
+        "\ude59\ude5b\ude5d\ude5f\ude61\ude62\ude64\ude67-\ude6a\ude6c-\ude72\ude74-\ude77\ude79-\ude7c\ude7e\ude80-\ude89\ude8b" +
+        "-\ude9b\udea1-\udea3\udea5-\udea9\udeab-\udebb]|[\ud83e][\udff0-\udff9]|[\ud869" +
+        "][\udc00-\udedf\udf00-\udfff]|[\ud86e][\udc00-\udc1d\udc20-\udfff]|[\ud873" +
+        "][\udc00-\udead\udeb0-\udfff]|[\ud87a][\udc00-\udfe0\udff0-\udfff]|[\ud87b" +
+        "][\udc00-\ude5d]|[\ud87e][\udc00-\ude1d]|[\ud884][\udc00-\udf4a\udf50" +
+        "-\udfff]|[\ud88d][\udc00-\udc79]";
+    // </path-characters>
+    private const string PathSegment = "(?:" + PathCharacters + ")+(?:\\[[0-9]+\\])?";
+    private const string TokenPath = PathSegment + "(?:\\." + PathSegment + ")*(?:\\(\\))?";
+    // A conditional token: ${condition ? branch}$ or ${condition ? branch : other branch}$, where a branch is a quoted text or a
+    // path. In a condition two adjacent quote-delimited spans also cover a doubled quote inside a string. A closed token with
+    // malformed branches is recognized too (and is an error when rendered), but ordinary ${...} text is left alone.
+    private const string StringSource = "\"(?:[^\"\\r\\n]|\"\")*\"";
+    private const string BranchSource = "(?:" + StringSource + "|" + TokenPath + ")";
+    private const string ConditionalSource = "\\$\\{((?:[^\"{}?\\r\\n]|\"[^\"\\r\\n]*\")*)\\?" +
+        "(?:[ \\t]*(" + BranchSource + ")[ \\t]*(?::[ \\t]*(" + BranchSource + ")[ \\t]*)?|[^{}\\r\\n]*)\\}\\$";
+    private static readonly Regex ReConditional = new Regex(ConditionalSource, RegexOptions.Compiled);
+    // The token forms in one pattern, so that a single pass renders them:
+    //   $'path'$           a quoted SQL string literal (group 1)
+    //   $|path|$           text that is safe on one SQL comment line (group 2)
+    //   $path$ or ${path}$ the value as it is (group 3)
+    //   ${c ? a : b}$      a conditional token (4 = the condition, 5 and 6 = the branches)
     private static readonly Regex ReToken = new Regex(
-        "\\$'(" + TokenPath + ")'\\$" + "|\\$\\|(" + TokenPath + ")\\|\\$" + "|\\$\\{?(" + TokenPath + ")\\}?\\$",
-        RegexOptions.Compiled | RegexOptions.Singleline);
+        "\\$'(" + TokenPath + ")'\\$" + "|\\$\\|(" + TokenPath + ")\\|\\$" + "|\\$\\{?(" + TokenPath + ")\\}?\\$" + "|" + ConditionalSource,
+        RegexOptions.Compiled);
 
     [SqlFunction(DataAccess = DataAccessKind.Read, SystemDataAccess = SystemDataAccessKind.Read, IsDeterministic = false, IsPrecise = true)]
     public static SqlString fn_sisulate(SqlString template, SqlString bindingsJson)
@@ -51,27 +166,37 @@ public static partial class SisulaRenderer
         return new SqlString(Render(template.Value, ctxJson));
     }
 
-    // Split outer SQL and /*~ ... ~*/ blocks
-    private static string Render(string tpl, string ctxJson)
+    // The fragments of the template being rendered, by name, and the names of those being used (to refuse a fragment that
+    // uses itself). A fragment belongs to one call of fn_sisulate. It is passed along, not kept in a static field, which a
+    // SAFE assembly may not write.
+    private sealed class Fragments
     {
-        // If no explicit blocks are present, treat the whole template as a Sisula script
-        if (tpl == null) return string.Empty;
-        if (tpl.IndexOf("/*~", StringComparison.Ordinal) < 0)
-        {
-            return RenderScript(tpl, ctxJson, null);
-        }
-        return Render(tpl, ctxJson, null);
+        public readonly Dictionary<string, string> Defined = new Dictionary<string, string>(StringComparer.Ordinal);
+        public readonly List<string> InUse = new List<string>();
     }
 
-    // Overload that carries loop variables to support nested foreach
-    private static string Render(string tpl, string ctxJson, Dictionary<string, string> loopVars)
+    // Split outer SQL and /*~ ... ~*/ blocks; without blocks the whole template is a Sisula script. The markers are found on
+    // the directive view, so that a marker inside a conditional token is data.
+    private static string Render(string tpl, string ctxJson)
+    {
+        if (string.IsNullOrEmpty(tpl)) return string.Empty;
+        var fragments = new Fragments();
+        var syntax = tpl.IndexOf("/*~", StringComparison.Ordinal) < 0 ? tpl : DirectiveView(tpl);
+        if (syntax.IndexOf("/*~", StringComparison.Ordinal) < 0)
+        {
+            return RenderScript(tpl, ctxJson, null, fragments);
+        }
+        return RenderBlocks(tpl, ctxJson, null, syntax, fragments);
+    }
+
+    private static string RenderBlocks(string tpl, string ctxJson, Dictionary<string, string> loopVars, string syntax, Fragments fragments)
     {
         if (string.IsNullOrEmpty(tpl)) return string.Empty;
         var sb = new StringBuilder();
         int i = 0;
         while (i < tpl.Length)
         {
-            int open = tpl.IndexOf("/*~", i, StringComparison.Ordinal);
+            int open = syntax.IndexOf("/*~", i, StringComparison.Ordinal);
             if (open < 0)
             {
                 // No more blocks; append rest as literal
@@ -82,18 +207,17 @@ public static partial class SisulaRenderer
             if (open > i) sb.Append(tpl, i, open - i);
 
             // Find matching close with nesting awareness
-            int pos = open + 3; // after '/*~'
+            int pos = open + 3;
             int depth = 1;
             while (pos < tpl.Length && depth > 0)
             {
-                int nextOpen = tpl.IndexOf("/*~", pos, StringComparison.Ordinal);
-                int nextClose = tpl.IndexOf("~*/", pos, StringComparison.Ordinal);
+                int nextOpen = syntax.IndexOf("/*~", pos, StringComparison.Ordinal);
+                int nextClose = syntax.IndexOf("~*/", pos, StringComparison.Ordinal);
                 if (nextClose < 0)
                 {
                     // Unbalanced; treat remainder as literal
                     sb.Append(tpl, open, tpl.Length - open);
-                    i = tpl.Length;
-                    goto ContinueOuter;
+                    return sb.ToString();
                 }
                 if (nextOpen >= 0 && nextOpen < nextClose)
                 {
@@ -109,8 +233,7 @@ public static partial class SisulaRenderer
             int close = pos - 3; // position of '~*/'
             if (depth == 0)
             {
-                var blockContent = tpl.Substring(open + 3, close - (open + 3));
-                sb.Append(RenderBlock(blockContent, ctxJson, loopVars));
+                sb.Append(RenderScript(tpl.Substring(open + 3, close - (open + 3)), ctxJson, loopVars, fragments));
                 i = close + 3;
             }
             else
@@ -119,8 +242,6 @@ public static partial class SisulaRenderer
                 sb.Append(tpl, open, tpl.Length - open);
                 i = tpl.Length;
             }
-
-        ContinueOuter:;
         }
         return sb.ToString();
     }
@@ -138,32 +259,10 @@ public static partial class SisulaRenderer
         return ReForeach.IsMatch(line) && !ReAnyEndFor.IsMatch(line);
     }
 
-    private static string RenderBlock(string block, string ctxJson, Dictionary<string, string> loopVars)
-    {
-        return RenderScript(block, ctxJson, loopVars);
-    }
-
-    // Parse a simple line-based script with directives (supports optional "$/" prefix):
-    //   foreach <var> in <path>
-    //   end
-    // Other lines are treated as content and expanded inline.
-    private static string RenderScript(string text, string ctxJson, Dictionary<string, string> loopVars)
+    // The lines of a script: comments, line guards, fragments, foreach and if blocks, and lines of content.
+    private static string RenderScript(string text, string ctxJson, Dictionary<string, string> loopVars, Fragments fragments)
     {
         if (string.IsNullOrEmpty(text)) return string.Empty;
-
-        // Precompiled regexes handle directive matching (Require $/ prefix for all directives)
-    var reForeach = ReForeach;
-    var reForeachInline = ReForeachInline;
-    var reForeachInlineEmbedded = ReForeachInlineEmbedded;
-    var reEndFor = ReEndFor;
-    var reIfInline = ReIfInline;
-    var reIfInlineEmbedded = ReIfInlineEmbedded;
-    var reIf = ReIf;
-    var reEndIf = ReEndIf; // For future if-blocks
-    var reElse = ReElse;
-    var reCommentLine = ReCommentLine;
-    var reInlineComment = ReInlineComment;
-
         var sb = new StringBuilder();
         int pos = 0;
 
@@ -176,44 +275,104 @@ public static partial class SisulaRenderer
             int lineStopTrim = lineStop;
             if (lineStopTrim > pos && text[lineStopTrim - 1] == '\r') lineStopTrim--;
             var line = text.Substring(pos, lineStopTrim - pos);
+            int nextLine = hasNewline ? (lineEnd + 1) : text.Length;
 
-            if (reCommentLine.IsMatch(line))
+            if (ReCommentLine.IsMatch(line))
             {
-                pos = hasNewline ? (lineEnd + 1) : text.Length;
+                pos = nextLine;
                 continue;
             }
 
-            line = reInlineComment.Replace(line, string.Empty);
+            var syntax = DirectiveView(line);
+            if (syntax.IndexOf("$-", StringComparison.Ordinal) >= 0)
+            {
+                line = StripInlineComments(line, syntax);
+                syntax = DirectiveView(line);
+            }
 
             // A line guard keeps its line, without the guard, when the condition holds, and leaves it out, newline and all,
             // when it does not.
-            if (ReHasWhen.IsMatch(line))
+            if (ReHasWhen.IsMatch(syntax))
             {
                 string guardContent, guardCondition;
-                SplitLineGuard(line, out guardContent, out guardCondition);
+                SplitLineGuard(line, syntax, out guardContent, out guardCondition);
                 if (!EvalConditionInContext(guardCondition, ctxJson, loopVars))
                 {
-                    pos = hasNewline ? (lineEnd + 1) : text.Length;
+                    pos = nextLine;
                     continue;
                 }
                 line = guardContent;
+                syntax = DirectiveView(line);
             }
 
-            var mForInline = reForeachInline.Match(line);
+            // "$/ define <name>" ... "$/ enddefine": the lines are kept under the name, not rendered here
+            if (ReDefineAny.IsMatch(syntax))
+            {
+                var mDefine = ReDefine.Match(line);
+                if (!mDefine.Success) throw new ArgumentException("Sisula: expected \"$/ define <name>\": " + line.Trim());
+                var defineName = mDefine.Groups[1].Value;
+                pos = nextLine;
+                int defineStart = pos, defineEnd = -1;
+                while (pos < text.Length)
+                {
+                    int nextLineEnd = text.IndexOf('\n', pos);
+                    bool nl = nextLineEnd >= 0;
+                    int stop = nl ? nextLineEnd : text.Length;
+                    int stopTrim = stop;
+                    if (stopTrim > pos && text[stopTrim - 1] == '\r') stopTrim--;
+                    var innerLine = text.Substring(pos, stopTrim - pos);
+                    if (ReDefineAny.IsMatch(innerLine))
+                        throw new ArgumentException("Sisula: a fragment is defined inside the fragment \"" + defineName + "\": " + innerLine.Trim());
+                    if (ReEndDefine.IsMatch(innerLine))
+                    {
+                        defineEnd = pos;
+                        pos = nl ? (nextLineEnd + 1) : text.Length;
+                        break;
+                    }
+                    pos = nl ? (nextLineEnd + 1) : text.Length;
+                }
+                if (defineEnd < 0) throw new ArgumentException("Sisula: \"$/ define " + defineName + "\" has no \"$/ enddefine\".");
+                fragments.Defined[defineName] = text.Substring(defineStart, defineEnd - defineStart);
+                continue;
+            }
+            if (ReEndDefine.IsMatch(syntax)) throw new ArgumentException("Sisula: \"$/ enddefine\" without \"$/ define\".");
+            // "$/ use <name>": the lines of the fragment, rendered here with the variables that are in scope here
+            if (ReUseAny.IsMatch(syntax))
+            {
+                var mUse = ReUse.Match(line);
+                if (!mUse.Success) throw new ArgumentException("Sisula: expected \"$/ use <name>\": " + line.Trim());
+                var useName = mUse.Groups[1].Value;
+                string fragment;
+                if (!fragments.Defined.TryGetValue(useName, out fragment))
+                    throw new ArgumentException("Sisula: unknown fragment \"" + useName + "\" (a fragment is defined with \"$/ define\" before it is used).");
+                if (fragments.InUse.Contains(useName)) throw new ArgumentException("Sisula: the fragment \"" + useName + "\" uses itself.");
+                fragments.InUse.Add(useName);
+                try
+                {
+                    sb.Append(RenderScript(fragment, ctxJson, loopVars, fragments));
+                }
+                finally
+                {
+                    fragments.InUse.RemoveAt(fragments.InUse.Count - 1);
+                }
+                pos = nextLine;
+                continue;
+            }
+
+            var mForInline = ReForeachInline.Match(syntax);
             if (mForInline.Success)
             {
-                pos = hasNewline ? (lineEnd + 1) : text.Length;
-                var rendered = RenderInlineForeachMatch(mForInline, ctxJson, loopVars, reForeachInlineEmbedded, reIfInlineEmbedded);
-                sb.Append(rendered);
+                pos = nextLine;
+                sb.Append(RenderInlineForeachMatch(mForInline, line, ctxJson, loopVars));
                 if (hasNewline) sb.Append('\n');
                 continue;
             }
 
-            var mFor = reForeach.Match(line);
+            var mFor = ReForeach.Match(line);
             if (mFor.Success)
             {
                 // Capture body until matching endfor (only $/ endfor closes foreach)
-                pos = hasNewline ? (lineEnd + 1) : text.Length;
+                pos = nextLine;
                 var bodyStart = pos;
                 int depth = 1;
                 while (pos < text.Length && depth > 0)
@@ -225,8 +384,16 @@ public static partial class SisulaRenderer
                     if (stopTrim > pos && text[stopTrim - 1] == '\r') stopTrim--;
                     var innerLine = text.Substring(pos, stopTrim - pos);
 
-                    if (OpensBlockForeach(innerLine)) depth++;
-                    else if (reEndFor.IsMatch(innerLine)) { depth--; if (depth == 0) { pos = nl ? (nextLineEnd + 1) : text.Length; break; } }
+                    if (OpensBlockForeach(DirectiveView(innerLine))) depth++;
+                    else if (ReEndFor.IsMatch(innerLine))
+                    {
+                        depth--;
+                        if (depth == 0)
+                        {
+                            pos = nl ? (nextLineEnd + 1) : text.Length;
+                            break;
+                        }
+                    }
                     // $/ endif does NOT close foreach
 
                     if (depth > 0)
@@ -234,7 +401,7 @@ public static partial class SisulaRenderer
                         pos = nl ? (nextLineEnd + 1) : text.Length;
                     }
                 }
-                var body = text.Substring(bodyStart, Math.Max(0, pos - bodyStart - 0));
+                var body = text.Substring(bodyStart, Math.Max(0, pos - bodyStart));
 
                 var varName = mFor.Groups[1].Value;
                 var spec = mFor.Groups[2].Value.Trim();
@@ -246,67 +413,30 @@ public static partial class SisulaRenderer
                 int n = items.Count;
                 for (int i = 0; i < n; i++)
                 {
-                    var itemJson = items[i];
                     var childVars = loopVars != null
                         ? new Dictionary<string, string>(loopVars)
                         : new Dictionary<string, string>();
-                    childVars[varName] = itemJson;
+                    childVars[varName] = items[i];
                     // Add per-variable loop metadata (no global LOOP). Key: __LOOP__<varName>
-                    var loopJson = string.Format("{{\"index\":{0},\"count\":{1},\"first\":{2},\"last\":{3}}}",
+                    childVars["__LOOP__" + varName] = string.Format("{{\"index\":{0},\"count\":{1},\"first\":{2},\"last\":{3}}}",
                         i, n, (i == 0 ? "true" : "false"), (i == n - 1 ? "true" : "false"));
-                    childVars["__LOOP__" + varName] = loopJson;
-                    sb.Append(RenderScript(body, ctxJson, childVars));
+                    sb.Append(RenderScript(body, ctxJson, childVars, fragments));
                 }
                 continue;
             }
 
-            // If this line is a standalone endfor (at top level), swallow it
-            if (reEndFor.IsMatch(line))
+            // A standalone endfor or endif (the end of a body that has been rendered) is swallowed
+            if (ReEndFor.IsMatch(line) || ReEndIf.IsMatch(line))
             {
-                pos = hasNewline ? (lineEnd + 1) : text.Length;
-                continue;
-            }
-            // If this line is a standalone endif (at top level), swallow it (future if-blocks)
-            if (reEndIf.IsMatch(line))
-            {
-                pos = hasNewline ? (lineEnd + 1) : text.Length;
+                pos = nextLine;
                 continue;
             }
 
-            // Expand inline directives on content lines BEFORE checking block directives. This keeps an
-            // inline "$/ if ... $/ endif" from being mistaken for a block-level if, and keeps the
-            // indentation of a line that holds nothing else.
-            if (reForeachInlineEmbedded.IsMatch(line))
+            if (OpensBlockIf(syntax))
             {
-                line = ExpandInlineForeach(line, ctxJson, loopVars, reForeachInlineEmbedded, reIfInlineEmbedded);
-            }
-            if (reIfInlineEmbedded.IsMatch(line))
-            {
-                line = ExpandInlineIfs(line, ctxJson, loopVars, reIfInlineEmbedded);
-            }
-
-            // Whatever inline if is left: $/ if <cond> <content> $/ endif
-            var mIfInline = reIfInline.Match(line);
-            if (mIfInline.Success)
-            {
-                string condition, whenTrue, whenFalse;
-                SplitInlineIfBody(mIfInline.Groups[1].Value, out condition, out whenTrue, out whenFalse);
-                bool condResult = EvalConditionInContext(condition, ctxJson, loopVars);
-                var branch = condResult ? whenTrue : whenFalse;
-                if (!string.IsNullOrEmpty(branch))
-                {
-                    sb.Append(RenderInline(branch, ctxJson, loopVars));
-                }
-                if (hasNewline) sb.Append('\n');
-                pos = hasNewline ? (lineEnd + 1) : text.Length;
-                continue;
-            }
-
-            var mIf = reIf.Match(line);
-            if (mIf.Success)
-            {
+                var mIf = ReIf.Match(line);
                 // Capture body until matching endif (only $/ endif closes if)
-                pos = hasNewline ? (lineEnd + 1) : text.Length;
+                pos = nextLine;
                 var bodyStart = pos;
                 int depth = 1;
                 bool elseFound = false;
@@ -325,7 +455,7 @@ public static partial class SisulaRenderer
                     if (stopTrim > pos && text[stopTrim - 1] == '\r') stopTrim--;
                     var innerLine = text.Substring(pos, stopTrim - pos);
 
-                    if (OpensBlockIf(innerLine)) depth++;
+                    if (OpensBlockIf(DirectiveView(innerLine))) depth++;
                     else if (depth == 1 && ReElif.IsMatch(innerLine))
                     {
                         if (elseFound) throw new ArgumentException("Sisula: \"$/ elif\" after \"$/ else\": " + innerLine.Trim());
@@ -338,7 +468,7 @@ public static partial class SisulaRenderer
                         elifEnds.Add(-1);
                         continue;
                     }
-                    else if (depth == 1 && reElse.IsMatch(innerLine))
+                    else if (depth == 1 && ReElse.IsMatch(innerLine))
                     {
                         elseFound = true;
                         if (elifConditions.Count == 0) trueBodyEnd = pos;
@@ -347,7 +477,7 @@ public static partial class SisulaRenderer
                         elseBodyStart = pos;
                         continue;
                     }
-                    else if (reEndIf.IsMatch(innerLine))
+                    else if (ReEndIf.IsMatch(innerLine))
                     {
                         depth--;
                         if (depth == 0)
@@ -388,19 +518,15 @@ public static partial class SisulaRenderer
                 if (branchBody == null) branchBody = elseBody;
                 if (!string.IsNullOrEmpty(branchBody))
                 {
-                    sb.Append(RenderScript(branchBody, ctxJson, loopVars));
+                    sb.Append(RenderScript(branchBody, ctxJson, loopVars, fragments));
                 }
                 continue;
             }
 
-            // Content line: expand tokens inline and preserve newline
-            // If line became empty after removing inline comments, skip emitting content but keep newline if present
-            if (line.Trim().Length > 0)
-            {
-                sb.Append(RenderInline(line, ctxJson, loopVars));
-            }
+            // A line of content: its inline directives and tokens
+            sb.Append(RenderContent(line, ctxJson, loopVars, true));
             if (hasNewline) sb.Append('\n');
-            pos = hasNewline ? (lineEnd + 1) : text.Length;
+            pos = nextLine;
         }
 
         return sb.ToString();
@@ -943,33 +1069,94 @@ public static partial class SisulaRenderer
         return v.ToString();
     }
 
-    private static string ExpandInlineIfs(string line, string ctxJson, Dictionary<string, string> loopVars, Regex matcher)
+    // Structural markers inside a conditional token are data. Directives are matched on this view, and the original text is
+    // sliced at the same offsets; the view is never rendered.
+    private static string DirectiveView(string text)
     {
-        if (string.IsNullOrEmpty(line)) return line;
-        return matcher.Replace(line, m =>
-        {
-            string condition, whenTrue, whenFalse;
-            SplitInlineIfBody(m.Groups[1].Value, out condition, out whenTrue, out whenFalse);
-            var branch = EvalConditionInContext(condition, ctxJson, loopVars) ? whenTrue : whenFalse;
-            // the branch of an "$/ elif" is itself an inline if, which is expanded in turn
-            if (branch != null && branch.IndexOf("$/", StringComparison.Ordinal) >= 0 && matcher.IsMatch(branch))
-                branch = ExpandInlineIfs(branch, ctxJson, loopVars, matcher);
-            return branch ?? string.Empty;
-        });
+        if (text.IndexOf("${", StringComparison.Ordinal) < 0 || text.IndexOf('?') < 0) return text;
+        return ReConditional.Replace(text, m => new string('_', m.Length));
     }
 
-    // "<content> $/ when <condition>": the content, without the guard and the spaces before it, and the condition. A guard
-    // decides on a line of content: a guard without a condition, or on a directive, is an error.
-    private static void SplitLineGuard(string line, out string content, out string condition)
+    // The line without its inline comments ($- ... -$), found on the directive view, so that one in a literal is text
+    private static string StripInlineComments(string line, string syntax)
     {
-        var m = ReWhen.Match(line);
-        content = m.Groups[1].Value;
-        condition = m.Groups[2].Value.Trim();
+        if (line == syntax) return ReInlineComment.Replace(line, string.Empty);
+        var sb = new StringBuilder();
+        int end = 0;
+        foreach (Match m in ReInlineComment.Matches(syntax))
+        {
+            sb.Append(line, end, m.Index - end);
+            end = m.Index + m.Length;
+        }
+        sb.Append(line, end, line.Length - end);
+        return sb.ToString();
+    }
+
+    // "<content> $/ when <condition>" (found on the directive view of the line, so that a guard written in the literal of a
+    // conditional token is text): the content, without the guard and the spaces before it, and the condition. A guard
+    // decides on a line of content: a guard without a condition, or on a directive, is an error.
+    private static void SplitLineGuard(string line, string syntax, out string content, out string condition)
+    {
+        var m = ReWhen.Match(syntax);
+        int contentLength = m.Groups[1].Length;
+        content = line.Substring(0, contentLength);
+        condition = line.Substring(line.Length - m.Groups[2].Length).Trim();
         if (condition.Length == 0)
             throw new ArgumentException("Sisula: a line guard \"$/ when\" needs a condition: " + line.Trim());
-        if (OpensBlockIf(content) || OpensBlockForeach(content) || ReElse.IsMatch(content) || ReElif.IsMatch(content) ||
-            ReEndIf.IsMatch(content) || ReEndFor.IsMatch(content))
+        var contentSyntax = syntax.Substring(0, contentLength);
+        if (OpensBlockIf(contentSyntax) || OpensBlockForeach(contentSyntax) || ReElse.IsMatch(contentSyntax) || ReElif.IsMatch(contentSyntax) ||
+            ReEndIf.IsMatch(contentSyntax) || ReEndFor.IsMatch(contentSyntax) || ReDefineAny.IsMatch(contentSyntax) || ReEndDefine.IsMatch(contentSyntax))
             throw new ArgumentException("Sisula: a line guard \"$/ when\" decides on a line of content, not on a directive: " + line.Trim());
+    }
+
+    // A line of content: its inline foreach and inline if directives, found on the directive view, and the tokens of the
+    // text between them. A completed iteration, and a branch that holds directives, are output, not more template source.
+    // With omitBlank, a line that renders to nothing but whitespace, and holds no directive output, renders as nothing.
+    private static string RenderContent(string text, string ctxJson, Dictionary<string, string> loopVars, bool omitBlank)
+    {
+        if (text.IndexOf("$/", StringComparison.Ordinal) < 0)
+            return omitBlank && text.Trim().Length == 0 ? string.Empty : RenderInline(text, ctxJson, loopVars);
+        var syntax = DirectiveView(text);
+        var output = new StringBuilder();
+        var pending = new StringBuilder();
+        bool directiveOutput = false;
+        int end = 0;
+        for (var m = ReInlineDirective.Match(syntax); m.Success; m = m.NextMatch())
+        {
+            pending.Append(text, end, m.Index - end);
+            if (m.Groups[1].Success)
+            {
+                output.Append(RenderInline(pending.ToString(), ctxJson, loopVars)).Append(RenderInlineForeachMatch(m, text, ctxJson, loopVars));
+                pending.Length = 0;
+                directiveOutput = true;
+            }
+            else
+            {
+                var body = text.Substring(m.Index + m.Groups[5].Length, m.Groups[6].Length);
+                string condition, whenTrue, whenFalse;
+                SplitInlineIfBody(body, out condition, out whenTrue, out whenFalse);
+                var branch = (EvalConditionInContext(condition, ctxJson, loopVars) ? whenTrue : whenFalse) ?? string.Empty;
+                if (branch.IndexOf("$/", StringComparison.Ordinal) >= 0)
+                {
+                    output.Append(RenderInline(pending.ToString(), ctxJson, loopVars)).Append(RenderContent(branch, ctxJson, loopVars, false));
+                    pending.Length = 0;
+                    directiveOutput = true;
+                }
+                else pending.Append(branch);
+            }
+            end = m.Index + m.Length;
+        }
+        pending.Append(text, end, text.Length - end);
+        var rest = pending.ToString();
+        if (omitBlank && !directiveOutput && rest.Trim().Length == 0) return string.Empty;
+        output.Append(RenderInline(rest, ctxJson, loopVars));
+        return output.ToString();
+    }
+
+    // The text of a quoted literal: without the quotes, and with a doubled quote as one
+    private static string UnquoteString(string literal)
+    {
+        return literal.Substring(1, literal.Length - 2).Replace("\"\"", "\"");
     }
 
     // Split an inline-if directive into condition and branch content while preserving user spacing.
@@ -1129,11 +1316,13 @@ public static partial class SisulaRenderer
         whenFalse = string.Empty;
         if (string.IsNullOrEmpty(remainder)) return;
 
+        // markers inside a conditional token are text
+        var syntax = DirectiveView(remainder);
         int depth = 0;
         int index = 0;
         while (index < remainder.Length)
         {
-            int marker = remainder.IndexOf("$/", index, StringComparison.Ordinal);
+            int marker = syntax.IndexOf("$/", index, StringComparison.Ordinal);
             if (marker < 0) break;
             int keywordStart = marker + 2;
             while (keywordStart < remainder.Length && char.IsWhiteSpace(remainder[keywordStart])) keywordStart++;
@@ -1177,17 +1366,13 @@ public static partial class SisulaRenderer
         }
     }
 
-    private static string ExpandInlineForeach(string text, string ctxJson, Dictionary<string, string> loopVars, Regex matcher, Regex reIfInlineEmbedded)
+    // An inline foreach, matched on the directive view of the text (ReForeachInline or ReInlineDirective: 1 = the head,
+    // 2 = the variable, 3 = the path and clauses, 4 = the body): the body, taken from the text itself, for each item.
+    private static string RenderInlineForeachMatch(Match match, string text, string ctxJson, Dictionary<string, string> loopVars)
     {
-        if (string.IsNullOrEmpty(text)) return text;
-        return matcher.Replace(text, m => RenderInlineForeachMatch(m, ctxJson, loopVars, matcher, reIfInlineEmbedded));
-    }
-
-    private static string RenderInlineForeachMatch(Match match, string ctxJson, Dictionary<string, string> loopVars, Regex matcher, Regex reIfInlineEmbedded)
-    {
-        var varName = match.Groups[1].Value;
-        var spec = match.Groups[2].Value.Trim();
-        var inlineBody = match.Groups[3].Value;
+        var varName = match.Groups[2].Value;
+        var spec = match.Groups[3].Value.Trim();
+        var inlineBody = text.Substring(match.Index + match.Groups[1].Length, match.Groups[4].Length);
 
         string pathInline, whereInline, orderInline;
         bool orderDescInline;
@@ -1208,30 +1393,33 @@ public static partial class SisulaRenderer
                 i, itemsInline.Count, (i == 0 ? "true" : "false"), (i == itemsInline.Count - 1 ? "true" : "false"));
             childVars["__LOOP__" + varName] = loopJson;
 
-            var iterationContent = inlineBody;
-            if (reIfInlineEmbedded.IsMatch(iterationContent))
-            {
-                iterationContent = ExpandInlineIfs(iterationContent, ctxJson, childVars, reIfInlineEmbedded);
-            }
-            iterationContent = ExpandInlineForeach(iterationContent, ctxJson, childVars, matcher, reIfInlineEmbedded);
-            sb.Append(RenderInline(iterationContent, ctxJson, childVars));
+            sb.Append(RenderContent(inlineBody, ctxJson, childVars, false));
         }
         return sb.ToString();
     }
 
     private static string RenderInline(string text, string ctxJson, Dictionary<string, string> loopVars)
     {
-        // Tokens: $path.to.value$ or ${path.to.value}$, and the escaping forms $'path'$ and $|path|$
+        // Tokens: $path.to.value$ or ${path.to.value}$, the escaping forms $'path'$ and $|path|$, and the conditional token
+        // ${condition ? branch : other branch}$, where a branch is a quoted text or a path.
         // Path grammar: identifier segments separated by dots, each segment may have an optional numeric index [0]
         // Example matches: S_SCHEMA, source.qualified, source.parts[0].name, part.index()
         // Method-style () only allowed at the end (metadata); intermediate segments cannot have ()
-        // One pass over all three forms: a second pass could reinterpret dollars that came from a
+        // One pass over all token forms: a second pass could reinterpret dollars that came from a
         // rendered value rather than from the template.
+        if (string.IsNullOrEmpty(text)) return string.Empty;
         return ReToken.Replace(text, m =>
         {
             if (m.Groups[1].Success) return SqlLiteral(ReadPath(ctxJson, loopVars, m.Groups[1].Value));
             if (m.Groups[2].Success) return SqlComment(ReadPath(ctxJson, loopVars, m.Groups[2].Value));
-            return ReadPath(ctxJson, loopVars, m.Groups[3].Value);
+            if (m.Groups[3].Success) return ReadPath(ctxJson, loopVars, m.Groups[3].Value);
+            var condition = m.Groups[4].Value;
+            if (condition.Trim().Length == 0 || !m.Groups[5].Success)
+                throw new ArgumentException("Sisula: expected conditional token ${condition ? \"text\" : \"other text\"}$, where a branch is a quoted text or a path (the else branch is optional).");
+            var branch = EvalConditionInContext(condition, ctxJson, loopVars) ? m.Groups[5] : m.Groups[6];
+            if (!branch.Success || branch.Length == 0) return string.Empty;
+            // a literal is its text; a path renders its value as a plain token does, and the value is not read again
+            return branch.Value[0] == '"' ? UnquoteString(branch.Value) : ReadPath(ctxJson, loopVars, branch.Value);
         });
     }
 
@@ -1289,8 +1477,12 @@ public static partial class SisulaRenderer
                     }
                     if (string.Equals(path, v, StringComparison.Ordinal))
                     {
-                        // Entire item
-                        return JsonRead(itemJson, "$");
+                        // The entire item. An object or an array is JSON text, which reads as itself; a plain value (a
+                        // string, a number, true or false) is the value itself, as OPENJSON gives it, which is not JSON
+                        string whole = null;
+                        try { whole = JsonRead(itemJson, "$"); }
+                        catch { whole = null; }
+                        return string.IsNullOrEmpty(whole) ? itemJson : whole;
                     }
                     if (path.StartsWith(v + ".", StringComparison.Ordinal))
                     {
