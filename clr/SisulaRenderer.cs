@@ -21,6 +21,10 @@ public static partial class SisulaRenderer
     private static readonly Regex ReIf = new Regex("^\\s*\\$/\\s*if\\s+(.+?)\\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex ReEndIf = new Regex("^\\s*\\$/\\s*endif\\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex ReElse = new Regex("^\\s*\\$/\\s*else\\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex ReElif = new Regex("^\\s*\\$/\\s*elif\\s+(.+?)\\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    // A line guard, "<content> $/ when <condition>": the content (without the spaces before the guard) and the condition.
+    private static readonly Regex ReWhen = new Regex("^(.*?)[ \\t]*\\$/[ \\t]*when\\b(.*)$", RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.Singleline);
+    private static readonly Regex ReHasWhen = new Regex("\\$/\\s*when\\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex ReCommentLine = new Regex("^\\s*\\$-.*$", RegexOptions.Compiled);
     private static readonly Regex ReInlineComment = new Regex("\\$-.*?-\\$", RegexOptions.Compiled);
     // Negation of one term: "not x" or "!x". Binds tighter than and/or; "!=" is a comparison, not a negation.
@@ -181,6 +185,20 @@ public static partial class SisulaRenderer
 
             line = reInlineComment.Replace(line, string.Empty);
 
+            // A line guard keeps its line, without the guard, when the condition holds, and leaves it out, newline and all,
+            // when it does not.
+            if (ReHasWhen.IsMatch(line))
+            {
+                string guardContent, guardCondition;
+                SplitLineGuard(line, out guardContent, out guardCondition);
+                if (!EvalConditionInContext(guardCondition, ctxJson, loopVars))
+                {
+                    pos = hasNewline ? (lineEnd + 1) : text.Length;
+                    continue;
+                }
+                line = guardContent;
+            }
+
             var mForInline = reForeachInline.Match(line);
             if (mForInline.Success)
             {
@@ -295,6 +313,9 @@ public static partial class SisulaRenderer
                 int trueBodyEnd = -1;
                 int elseBodyStart = -1;
                 int endIfStart = -1;
+                var elifConditions = new List<string>();
+                var elifStarts = new List<int>();
+                var elifEnds = new List<int>();
                 while (pos < text.Length && depth > 0)
                 {
                     int nextLineEnd = text.IndexOf('\n', pos);
@@ -305,10 +326,23 @@ public static partial class SisulaRenderer
                     var innerLine = text.Substring(pos, stopTrim - pos);
 
                     if (OpensBlockIf(innerLine)) depth++;
+                    else if (depth == 1 && ReElif.IsMatch(innerLine))
+                    {
+                        if (elseFound) throw new ArgumentException("Sisula: \"$/ elif\" after \"$/ else\": " + innerLine.Trim());
+                        if (elifConditions.Count > 0) elifEnds[elifEnds.Count - 1] = pos;
+                        else trueBodyEnd = pos;
+                        var elifCondition = ReElif.Match(innerLine).Groups[1].Value.Trim();
+                        pos = nl ? (nextLineEnd + 1) : text.Length;
+                        elifConditions.Add(elifCondition);
+                        elifStarts.Add(pos);
+                        elifEnds.Add(-1);
+                        continue;
+                    }
                     else if (depth == 1 && reElse.IsMatch(innerLine))
                     {
                         elseFound = true;
-                        trueBodyEnd = pos;
+                        if (elifConditions.Count == 0) trueBodyEnd = pos;
+                        else if (elifEnds[elifEnds.Count - 1] < 0) elifEnds[elifEnds.Count - 1] = pos;
                         pos = nl ? (nextLineEnd + 1) : text.Length;
                         elseBodyStart = pos;
                         continue;
@@ -331,7 +365,8 @@ public static partial class SisulaRenderer
                     }
                 }
                 if (endIfStart < 0) endIfStart = pos;
-                if (!elseFound) trueBodyEnd = endIfStart;
+                if (elifEnds.Count > 0 && elifEnds[elifEnds.Count - 1] < 0) elifEnds[elifEnds.Count - 1] = endIfStart;
+                if (!elseFound && elifConditions.Count == 0) trueBodyEnd = endIfStart;
                 else if (trueBodyEnd < 0) trueBodyEnd = endIfStart;
 
                 var trueBody = text.Substring(bodyStart, Math.Max(0, trueBodyEnd - bodyStart));
@@ -341,10 +376,16 @@ public static partial class SisulaRenderer
                     elseBody = text.Substring(elseBodyStart, Math.Max(0, endIfStart - elseBodyStart));
                 }
 
+                // The conditions are tested in order, and the first that holds decides (loop variables are in scope)
                 var condition = mIf.Groups[1].Value.Trim();
-                // Evaluate condition using available loop variables so expressions like LOOP.first work
-                bool condResult = EvalConditionInContext(condition, ctxJson, loopVars);
-                var branchBody = condResult ? trueBody : elseBody;
+                string branchBody = null;
+                if (EvalConditionInContext(condition, ctxJson, loopVars)) branchBody = trueBody;
+                for (int e = 0; branchBody == null && e < elifConditions.Count; e++)
+                {
+                    if (EvalConditionInContext(elifConditions[e], ctxJson, loopVars))
+                        branchBody = text.Substring(elifStarts[e], Math.Max(0, elifEnds[e] - elifStarts[e]));
+                }
+                if (branchBody == null) branchBody = elseBody;
                 if (!string.IsNullOrEmpty(branchBody))
                 {
                     sb.Append(RenderScript(branchBody, ctxJson, loopVars));
@@ -910,8 +951,25 @@ public static partial class SisulaRenderer
             string condition, whenTrue, whenFalse;
             SplitInlineIfBody(m.Groups[1].Value, out condition, out whenTrue, out whenFalse);
             var branch = EvalConditionInContext(condition, ctxJson, loopVars) ? whenTrue : whenFalse;
+            // the branch of an "$/ elif" is itself an inline if, which is expanded in turn
+            if (branch != null && branch.IndexOf("$/", StringComparison.Ordinal) >= 0 && matcher.IsMatch(branch))
+                branch = ExpandInlineIfs(branch, ctxJson, loopVars, matcher);
             return branch ?? string.Empty;
         });
+    }
+
+    // "<content> $/ when <condition>": the content, without the guard and the spaces before it, and the condition. A guard
+    // decides on a line of content: a guard without a condition, or on a directive, is an error.
+    private static void SplitLineGuard(string line, out string content, out string condition)
+    {
+        var m = ReWhen.Match(line);
+        content = m.Groups[1].Value;
+        condition = m.Groups[2].Value.Trim();
+        if (condition.Length == 0)
+            throw new ArgumentException("Sisula: a line guard \"$/ when\" needs a condition: " + line.Trim());
+        if (OpensBlockIf(content) || OpensBlockForeach(content) || ReElse.IsMatch(content) || ReElif.IsMatch(content) ||
+            ReEndIf.IsMatch(content) || ReEndFor.IsMatch(content))
+            throw new ArgumentException("Sisula: a line guard \"$/ when\" decides on a line of content, not on a directive: " + line.Trim());
     }
 
     // Split an inline-if directive into condition and branch content while preserving user spacing.
@@ -1102,6 +1160,15 @@ public static partial class SisulaRenderer
                         int contentStart = keywordEnd;
                         while (contentStart < remainder.Length && char.IsWhiteSpace(remainder[contentStart])) contentStart++;
                         whenFalse = remainder.Substring(contentStart);
+                        return;
+                    }
+                    break;
+                case "elif":
+                    // "A $/ elif c B $/ else C": the false branch is the inline if "$/ if c B $/ else C $/ endif"
+                    if (depth == 0)
+                    {
+                        whenTrue = remainder.Substring(0, marker);
+                        whenFalse = "$/ if" + remainder.Substring(keywordEnd) + "$/ endif";
                         return;
                     }
                     break;
